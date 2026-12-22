@@ -515,6 +515,45 @@ verishield/
    The Preprod deployment and the wallet-driven provisioning path are real and on-chain; the
    two are never conflated in the UI or this README.
 
+## Experimental ZK proof validation (local, isolated)
+
+This repo also contains **isolated experimental contracts/scripts** used to validate real Midnight proof execution on a local v8 devnet. They are **separate from the production `credential-registry` contract** and do not replace the Preprod-deployed registry.
+
+**What is production vs experimental**
+- **Production (this branch):** `packages/contracts/src/credential-registry.compact` + committed managed artifacts; Preprod deployment evidence in `managed/deploy/preprod.json`.
+- **Experimental (local proof validation):** `packages/contracts/src/authorization-proof.compact` and `packages/contracts/src/experimental-proof.compact` with reproducible scripts (`real-proof-experiment.ts`, `authorization-*.ts`). These are for local validation only.
+
+**Local Docker setup (v8, isolated clean project)**
+- Reference stack: `docker-compose-v8.yml` (node `1.0.300`, indexer `4.3.7`, proof-server `8.1.0`, ledger-v8).
+- Isolated clean project used for verification: `docker-compose-v2-clean.yml` (`verishield-v2-clean`, localhost-only ports, independent volume/container names; no shared original writable DB/wallet/blockchain storage).
+
+**Actual verification results (local devnet, real proofs, synthetic credentials)**
+- `real-proof-experiment.ts` (experimental-proof): real ZK proof accepted with on-chain state mutation; threshold-too-high and forged-commitment cases rejected at proof/circuit stage; simulator execution produced no submittable proof.
+- `authorization-verification.ts` (authorization-proof, fresh clean devnet, full wallet sync): **5/5 scenarios passed** with ledger before/after confirmation:
+  1. Valid authorization accepted (counter/nullifier mutated).
+  2. Revoked credential rejected (`Credential has been revoked`) after revocation confirmed in ledger; no counter/nullifier change.
+  3. Inactive issuer rejected (`Issuer inactive`) after inactive status confirmed in ledger; no counter/nullifier change.
+  4. Outdated policy rejected (`Policy version is not current`); no counter/nullifier change.
+  5. Duplicate authorization rejected (`Nullifier already used (replay)`); no counter/nullifier change.
+
+**Important limitation / root cause found during validation**
+- Earlier local runs saw node `Invalid Transaction: Custom error: 104/170`. With corrected full wallet synchronization (`start(true)` / full shielded+dust+unshielded sync before build/prove/submit), the 170 (`InvalidDustSpendProof`) blocker was resolved and the clean-devnet authorization run completed. The 104/170 numeric mapping was not re-downloaded from docs in this session but is consistent with observed behavior; treat as local-devnet validation evidence, not a public-network/production claim.
+- No claim of unlinkability, front-running resistance, or production readiness is made from these experiments.
+
+## Submission readiness
+
+Phase 5 checklist, refreshed for the `preprod-v8-compat` submission:
+
+| Item | Status |
+|------|--------|
+| MVP live on Preprod (verifiable address) | **Done** — real, finalized contract `f9966bb9b48e0eba85a59909b0a3619e904a48888f5c19b6ab9501efa958747f` ([Live deployment](#live-deployment)); on-chain provisioning of the deploy-record issuer/schema is the next on-chain step |
+| Frontend deployed publicly | Done — previous public demo at <https://proofkey-seven.vercel.app/> (`vercel.json` in repo) |
+| README with setup + usage | Done (this file) |
+| CI/CD passing on repo | Done — [workflow](https://github.com/pratikshakalbhor/verishield/actions/workflows/ci.yml) runs lint · typecheck · build · e2e-crypto on `main` |
+| X profile linked in README | **Done** — <https://x.com/PratikshaK61510/status/2103707542350409981?s=20> |
+| 15+ meaningful commits | Done — 49 commits on `main` and on `preprod-v8-compat` |
+| Demo video recorded | **Needs recording** (script in [`doc/demo-script.md`](doc/demo-script.md)) |
+
 ## License
 
 Apache-2.0 — see the [`LICENSE`](LICENSE) file (© 2026 Pratiksha Kalbhor). The text is the

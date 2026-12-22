@@ -1,4 +1,4 @@
-node_modules
+﻿node_modules
 dist
 .env
 .env.local
@@ -27,6 +27,20 @@ packages/contracts/managed/*/keys/
 
 # Test-run logs produced by the local devnet/e2e harness.
 logs/
+*.log
 
-# Dust-wallet sync checkpoints/recovered state (sensitive wallet view state — never committed).
+# Dust-wallet sync checkpoints/recovered state (sensitive wallet view state â€” never committed).
 .wallet-dust-sync/
+
+# Local Midnight wallet/indexer DB state (never committed).
+midnight-level-db/
+
+# Machine-generated experiment evidence/diagnostics (keep local; reproducible via scripts).
+*-evidence.json
+submit-diagnostic.json
+wallet-diagnostic.json
+_tmp_*
+
+# Generated experimental contract artifacts (regenerate with compact toolchain).
+packages/contracts/managed/authorization-proof/
+packages/contracts/managed/experimental-proof/
