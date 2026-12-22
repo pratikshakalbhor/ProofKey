@@ -1,0 +1,125 @@
+pragma language_version >= 0.23;
+
+import CompactStandardLibrary;
+
+// ============================================================================
+// VeriShield V2 - corrected AUTHORIZATION circuit (isolated experiment)
+//
+// Complements experimental-proof.compact. Demonstrates, with REAL proofs via
+// the proof server on ledger v8, the corrected authorization design:
+//
+//   1. Holder binding to a PRIVATE holder secret (not a public address/pubkey).
+//   2. Policy-version validation INSIDE the protected circuit execution
+//      (stale/mismatched policy is rejected, not just at the app layer).
+//   3. A domain-separated nullifier from the PRIVATE holder secret + an
+//      explicit authorization scope (network, contract, policy,
+//      policyVersion, action, beneficiary, challenge).
+//   4. Single-use nullifier: consumption is atomic with the protected state
+//      mutation; replay of the same scope is rejected.
+//   5. Issuer-status, revocation and policy-state enforcement during the
+//      protected circuit execution.
+//
+// Demo-only admin setters (setPolicyVersion / setIssuerActive /
+// revokeCommitment) exist to establish local state; they carry NO
+// authorization check and are not part of any production policy.
+// ============================================================================
+
+// --- ledger state -----------------------------------------------------------
+export ledger currentPolicyVersion: Bytes<32>;
+export ledger issuerActive: Boolean;
+export ledger revokedCommitments: Set<Bytes<32>>;
+export ledger usedNullifiers: Set<Bytes<32>>;
+export ledger authCounter: Counter;
+export ledger lastAuthChallenge: Bytes<32>;
+export ledger lastAuthPolicyVersion: Bytes<32>;
+
+// --- private witness: the holder's secret scalar (never leaves the prover) ----
+witness holderSecret(): Bytes<32>;
+
+// --- pure helpers (off-chain reproducible) -----------------------------------
+pure circuit authTag(): Bytes<32> {
+  return pad(32, "verishield:auth:v1");
+}
+
+// Holder binding: public commitment = H(tag, secret). Proves knowledge of the
+// private holder secret without revealing it.
+export pure circuit holderCommitment(secret: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([authTag(), secret]);
+}
+
+// Domain-separated nullizer over the FULL authorization scope and the PRIVATE
+// holder secret. The nullifier depends on private holder-secret knowledge
+// (disclosed explicitly at the call site), so it cannot be forged from public
+// inputs alone, and two different holders (different secrets) never collide
+// even when authorizing the identical scope.
+export pure circuit nullifierOf(
+  networkId: Bytes<32>,
+  contractId: Bytes<32>,
+  policyId: Bytes<32>,
+  policyVersion: Bytes<32>,
+  actionId: Bytes<32>,
+  beneficiary: Bytes<32>,
+  challenge: Bytes<32>,
+  secret: Bytes<32>,
+): Bytes<32> {
+  return persistentHash<Vector<9, Bytes<32>>>([
+    authTag(), networkId, contractId, policyId, policyVersion, actionId, beneficiary, challenge, secret,
+  ]);
+}
+
+// --- demo-only admin setters (establish local state) --------------------------
+export circuit setPolicyVersion(version: Bytes<32>): [] {
+  currentPolicyVersion = disclose(version);
+}
+
+export circuit setIssuerActive(active: Boolean): [] {
+  issuerActive = disclose(active);
+}
+
+export circuit revokeCommitment(commitment: Bytes<32>): [] {
+  revokedCommitments.insert(disclose(commitment));
+}
+
+// --- protected authorization circuit -----------------------------------------
+export circuit authorize(
+  holderCommitment: Bytes<32>,
+  policyId: Bytes<32>,
+  policyVersion: Bytes<32>,
+  networkId: Bytes<32>,
+  contractId: Bytes<32>,
+  actionId: Bytes<32>,
+  beneficiary: Bytes<32>,
+  challenge: Bytes<32>,
+): Boolean {
+  const secret = holderSecret();
+
+  // 1. Holder binding: prove knowledge of the private holder secret.
+  assert(persistentHash<Vector<2, Bytes<32>>>([authTag(), secret]) == disclose(holderCommitment), "Holder secret does not match commitment");
+
+  // 2. In-circuit policy-version validation (reject stale/mismatched policy).
+  assert(disclose(policyVersion) == currentPolicyVersion, "Policy version is not current");
+
+  // 3. Issuer-status, revocation and policy-state enforcement (protected execution).
+  assert(issuerActive, "Issuer inactive");
+  assert(!revokedCommitments.member(disclose(holderCommitment)), "Credential has been revoked");
+
+  // 4. Domain-separated nullifier from the PRIVATE holder secret + full scope.
+  //    `disclose(secret)` is an explicit, intentional disclosure: the nullifier
+  //    is a one-way hash of the secret, so the secret itself is not revealed in
+  //    public state, but the compiler treats the witness-derived value as
+  //    authorized to influence ledger state.
+  const nf = nullifierOf(
+    disclose(networkId), disclose(contractId), disclose(policyId), disclose(policyVersion),
+    disclose(actionId), disclose(beneficiary), disclose(challenge), disclose(secret),
+  );
+
+  // 5. Single-use: reject if already consumed; consume atomically with mutation.
+  assert(!usedNullifiers.member(nf), "Nullifier already used (replay)");
+  usedNullifiers.insert(nf);
+
+  // 6. Protected state mutation (atomic with nullifier consumption).
+  authCounter.increment(1);
+  lastAuthChallenge = disclose(challenge);
+  lastAuthPolicyVersion = disclose(policyVersion);
+  return true;
+}

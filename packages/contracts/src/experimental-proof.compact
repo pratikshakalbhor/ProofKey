@@ -1,0 +1,57 @@
+pragma language_version >= 0.23;
+
+import CompactStandardLibrary;
+
+// ============================================================================
+// VeriShield V2 - isolated experimental circuit (REAL PROOF GATE)
+//
+// Deliberately separate from the production `credential-registry` contract so
+// the real-proof experiment cannot alter production state or logic.
+//
+// Demonstrates, on ledger v8 with the real Midnight proof server:
+//   1. private witness input   -> experimentSecret()
+//   2. public eligibility      -> commitment (binding) + threshold
+//   3. genuine ZK proof        -> proveAndRecord
+//   4. protected mutation      -> experimentCounter / nonce / commitment
+//
+// The circuit proves knowledge of a private `secret` (Uint<64>) whose
+// domain-separated commitment equals the public `commitment`, AND that
+// secret >= public `threshold`; only then does it mutate ledger state
+// atomically. The secret is a synthetic Uint<64> for the experiment; the
+// point under test is the proof mechanism, not secret entropy.
+// ============================================================================
+
+export ledger experimentCounter: Counter;
+export ledger lastExperimentNonce: Bytes<32>;
+export ledger lastExperimentCommitment: Bytes<32>;
+
+// Private witness: the secret the holder knows. Never leaves the prover.
+witness experimentSecret(): Uint<64>;
+
+// Domain-separation scalar (pure so it is reproducible off-chain).
+pure circuit expTag(): Uint<64> {
+  return 1;
+}
+
+// Pure helper: public commitment = persistentHash(tag, secret).
+// Off-chain TypeScript derives the exact same commitment for a candidate
+// secret (used to build the positive case and to forge a wrong one).
+export pure circuit expCommitment(secret: Uint<64>): Bytes<32> {
+  return persistentHash<Vector<2, Uint<64>>>([expTag(), secret]);
+}
+
+// Protected circuit: prove knowledge of a secret matching the public
+// commitment and meeting the public threshold; then mutate ledger state.
+export circuit proveAndRecord(
+  commitment: Bytes<32>,
+  threshold: Uint<64>,
+  nonce: Bytes<32>,
+): Boolean {
+  const secret = experimentSecret();
+  assert(persistentHash<Vector<2, Uint<64>>>([expTag(), secret]) == disclose(commitment), "Secret does not match commitment");
+  assert(secret >= disclose(threshold), "Below eligibility threshold");
+  experimentCounter.increment(1);
+  lastExperimentNonce = disclose(nonce);
+  lastExperimentCommitment = disclose(commitment);
+  return true;
+}
