@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import { db } from './db/client.js';
 import { migrate } from './db/migrate.js';
 import { admins, credentials, institutions, schemas, students } from './db/schema.js';
@@ -10,6 +11,7 @@ import {
   getPrimaryInstitution,
 } from './services/institution.service.js';
 import { createStudent } from './services/student.service.js';
+import type { Role } from './types/auth.js';
 import type { Student } from './db/schema.js';
 
 /**
@@ -18,7 +20,25 @@ import type { Student } from './db/schema.js';
  * Creates one university (Savitribai Phule Pune University), three admins, two
  * credential schemas, 40 students and 15 issued credentials. Deterministic;
  * re-running is a no-op unless `SEED_RESET=1`.
+ *
+ * PRODUCTION GUARD: the default admin passwords below are predictable and must
+ * never be used in production. If NODE_ENV=production, seeding is refused
+ * unconditionally before any database mutation occurs.
  */
+const DEMO_ADMINS: Array<{ email: string; password: string; role: Role }> = [
+  { email: 'admin@sppu.ac.in', password: 'Admin@12345', role: 'admin' },
+  { email: 'registrar@sppu.ac.in', password: 'Registrar@12345', role: 'registrar' },
+  { email: 'viewer@sppu.ac.in', password: 'Viewer@12345', role: 'viewer' },
+];
+
+export function assertNotProduction() {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      '[seed] refusing to seed predictable demo passwords in production. ' +
+        'Set NODE_ENV != production to seed.',
+    );
+  }
+}
 
 const FIRST_NAMES = [
   'Aarav', 'Vivaan', 'Aditya', 'Vihaan', 'Arjun', 'Reyansh', 'Muhammad', 'Sai',
@@ -63,7 +83,9 @@ function buildStudents(): Array<Parameters<typeof createStudent>[1]> {
   });
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
+  assertNotProduction();
+
   migrate();
 
   if (getPrimaryInstitution() && process.env.SEED_RESET !== '1') {
@@ -87,27 +109,20 @@ async function main(): Promise<void> {
   });
   console.log(`[seed] institution: ${institution.name} (${institution.id})`);
 
-  const admin = await createAdmin({
-    institutionId: institution.id,
-    email: 'admin@sppu.ac.in',
-    password: 'Admin@12345',
-    role: 'admin',
-  });
-  await createAdmin({
-    institutionId: institution.id,
-    email: 'registrar@sppu.ac.in',
-    password: 'Registrar@12345',
-    role: 'registrar',
-  });
-  await createAdmin({
-    institutionId: institution.id,
-    email: 'viewer@sppu.ac.in',
-    password: 'Viewer@12345',
-    role: 'viewer',
-  });
+  let adminId: string | undefined;
+  for (const { email, password, role } of DEMO_ADMINS) {
+    const createdAdmin = await createAdmin({
+      institutionId: institution.id,
+      email,
+      password,
+      role,
+    });
+    if (email === 'admin@sppu.ac.in') adminId = createdAdmin.id;
+  }
+  if (!adminId) throw new Error('[seed] admin@sppu.ac.in not created');
   console.log('[seed] admins: admin@ / registrar@ / viewer@ sppu.ac.in');
 
-  const anchor = await anchorIssuerOnChain(institution, admin.id, true);
+  const anchor = await anchorIssuerOnChain(institution, adminId, true);
   console.log(`[seed] issuer anchored on-chain${anchor.issuerId ? `: ${anchor.issuerId}` : ''}`);
 
   const degreeSchema = createSchema(
@@ -122,7 +137,7 @@ async function main(): Promise<void> {
         { name: 'graduationYear', type: 'number', required: true },
       ],
     },
-    admin.id,
+    adminId,
   );
   const licenseSchema = createSchema(
     {
@@ -135,13 +150,13 @@ async function main(): Promise<void> {
         { name: 'validUntil', type: 'date', required: true },
       ],
     },
-    admin.id,
+    adminId,
   );
   console.log(`[seed] schemas: ${degreeSchema.name}@${degreeSchema.version}, ${licenseSchema.name}@${licenseSchema.version}`);
 
   const created: Student[] = [];
   for (const input of buildStudents()) {
-    created.push(createStudent(institution.id, input, admin.id));
+    created.push(createStudent(institution.id, input, adminId));
   }
   console.log(`[seed] students: ${created.length}`);
 
@@ -149,7 +164,7 @@ async function main(): Promise<void> {
   for (let i = 0; i < 15; i += 1) {
     const student = created[i];
     const schemaRow = i < 10 ? degreeSchema : licenseSchema;
-    await issueCredential(institution, { studentId: student.id, schemaId: schemaRow.id }, admin.id);
+    await issueCredential(institution, { studentId: student.id, schemaId: schemaRow.id }, adminId);
     issued += 1;
   }
   console.log(`[seed] credentials issued: ${issued}`);
@@ -160,7 +175,12 @@ async function main(): Promise<void> {
   console.log('         viewer@sppu.ac.in / Viewer@12345 (viewer)');
 }
 
-main().catch((error) => {
-  console.error('[seed] failed:', error);
-  process.exit(1);
-});
+const invokedDirectly =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (invokedDirectly) {
+  main().catch((error) => {
+    console.error('[seed] failed:', error);
+    process.exit(1);
+  });
+}
