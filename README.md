@@ -529,12 +529,12 @@ This repo also contains **isolated experimental contracts/scripts** used to vali
 
 **Actual verification results (local devnet, real proofs, synthetic credentials)**
 - `real-proof-experiment.ts` (experimental-proof): real ZK proof accepted with on-chain state mutation; threshold-too-high and forged-commitment cases rejected at proof/circuit stage; simulator execution produced no submittable proof.
-- `authorization-verification.ts` (authorization-proof, fresh clean devnet, full wallet sync): **5/5 scenarios passed** with ledger before/after confirmation:
-  1. Valid authorization accepted (counter/nullifier mutated).
-  2. Revoked credential rejected (`Credential has been revoked`) after revocation confirmed in ledger; no counter/nullifier change.
-  3. Inactive issuer rejected (`Issuer inactive`) after inactive status confirmed in ledger; no counter/nullifier change.
-  4. Outdated policy rejected (`Policy version is not current`); no counter/nullifier change.
-  5. Duplicate authorization rejected (`Nullifier already used (replay)`); no counter/nullifier change.
+- `authorization-verification.ts` (authorization-proof, fresh clean local devnet `verishield-v2-clean`, full wallet sync). Confirmed 5-scenario run with real local proofs and ledger before/after confirmation (see `docs/zk-proof-verification.md`; `authorization-verification-evidence.json` is machine-generated locally):
+  1. Valid authorization (S1) accepted (counter/nullifier mutated).
+  2. Duplicate/replay (S1) rejected (`Nullifier already used (replay)`); no state change.
+  3. Outdated/stale policy (S1, wrong policy version, fresh challenge) rejected (`Policy version is not current`); no state change.
+  4. Revoked credential (S1; revocation confirmed on-ledger, then fresh challenge) rejected (`Credential has been revoked`); no state change after rejection.
+  5. Inactive issuer (independent non-revoked S2; issuer deactivated on-ledger, then fresh challenge) rejected (`Issuer inactive`); no state change after rejection. Fixture uses S2 so issuer inactivity is the only failing precondition.
 
 **Important limitation / root cause found during validation**
 - Earlier local runs saw node `Invalid Transaction: Custom error: 104/170`. With corrected full wallet synchronization (`start(true)` / full shielded+dust+unshielded sync before build/prove/submit), the 170 (`InvalidDustSpendProof`) blocker was resolved and the clean-devnet authorization run completed. The 104/170 numeric mapping was not re-downloaded from docs in this session but is consistent with observed behavior; treat as local-devnet validation evidence, not a public-network/production claim.

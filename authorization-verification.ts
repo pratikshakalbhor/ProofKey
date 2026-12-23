@@ -266,8 +266,18 @@ async function main() {
 
   // ================================================================
   // SCENARIO 5: INACTIVE ISSUER REJECTION
+  // Uses a SEPARATE valid, non-revoked credential (S2) so the only
+  // failing precondition is issuer inactivity.
   // ================================================================
-  plog('\n=== SCENARIO 5: Inactive issuer ===');
+  plog('\n=== SCENARIO 5: Inactive issuer (separate valid, non-revoked credential) ===');
+  const S2 = b32('holder-secret-002');
+  const commitment2 = authPure.holderCommitment(S2);
+  evidence.scenarios.inactiveIssuerCredential = {
+    secretLabel: 'holder-secret-002',
+    commitment: hex32(commitment2),
+    revoked: false,
+    note: 'Separate credential; never revoked. S1 was revoked in Scenario 4.',
+  };
   const beforeSetInactive = await snapshot(providers, currentAddress);
   const setInactive = await attemptCallBlocking(providers, makeCc(zero32), 'setIssuerActive', [false]);
   plog(`setIssuerActive(false): ok=${setInactive.ok} ${setInactive.error ?? ''}`);
@@ -279,10 +289,10 @@ async function main() {
 
   const beforeInactiveAuth = await snapshot(providers, currentAddress);
   const CH4 = b32('challenge-inactive');
-  const inactiveAuth = await attemptCallBlocking(providers, makeCc(S), 'authorize',
-    [commitment, POLICY_ID, POLICY_V, NETWORK_ID_B, contractIdBytes, ACTION_ID, BENEFICIARY, CH4]);
+  const inactiveAuth = await attemptCallBlocking(providers, makeCc(S2), 'authorize',
+    [commitment2, POLICY_ID, POLICY_V, NETWORK_ID_B, contractIdBytes, ACTION_ID, BENEFICIARY, CH4]);
   plog(`inactive-issuer-auth: ok=${inactiveAuth.ok} ${inactiveAuth.error ?? ''} classification=${inactiveAuth.classification ?? 'n/a'}`);
-  evidence.scenarios.inactiveIssuer = { ...inactiveAuth, beforeLedger: beforeInactiveAuth };
+  evidence.scenarios.inactiveIssuer = { ...inactiveAuth, beforeLedger: beforeInactiveAuth, credential: 'S2 (holder-secret-002, non-revoked)' };
   evidence.scenarios.inactiveIssuer.afterLedger = await snapshot(providers, currentAddress);
   const inactiveUnchanged = evidence.scenarios.inactiveIssuer.beforeLedger.authCounter === evidence.scenarios.inactiveIssuer.afterLedger.authCounter &&
     evidence.scenarios.inactiveIssuer.beforeLedger.usedNullifiersSize === evidence.scenarios.inactiveIssuer.afterLedger.usedNullifiersSize;
