@@ -1,4 +1,4 @@
-﻿node_modules
+node_modules
 dist
 .env
 .env.local
@@ -55,3 +55,6 @@ minimal-submit-test3.ts
 authorization-minimal-experiment.ts
 authorization-inactive-experiment.ts
 authorization-security-experiment.ts
+
+# Generated experimental contract artifacts (regenerate with compact toolchain).
+packages/contracts/managed/authorization-v2/

@@ -1,0 +1,391 @@
+pragma language_version >= 0.23;
+
+import CompactStandardLibrary;
+
+// ============================================================================
+// VeriShield V2 - isolated dual-credential authorization contract (EXPERIMENT)
+// Ledger-v8 / Compact 0.31.1 compatible. No production contract changes.
+//
+// Demonstrates bounded authorization using two independent credentials:
+//   A) Identity/KYC credential (identity issuer)
+//   B) Financial eligibility credential (financial issuer)
+//
+// Enforces (circuit/ledger): trusted issuer approval/roles, issuer-active
+// status, credential authenticity via issuer-authorized anchored commitments,
+// same-holder binding by private witness knowledge, policy version/context,
+// beneficiary/action/application/challenge scope, challenge expiry + single-use
+// consumption, revocation, expiry, and atomic protected-state mutation.
+//
+// NOT production-ready. Synthetic demo policy only. No funds/lending.
+// ============================================================================
+
+export enum IssuerRole { IDENTITY_KYC, FINANCIAL }
+
+// (secondsPerYear removed: age is issuer-attested via ageAtLeastYears, no DOB time derivation)
+
+circuit tagIdentity(): Bytes<32> { return pad(32, "verishield:v2:id:v1"); }
+circuit tagFinancial(): Bytes<32> { return pad(32, "verishield:v2:fin:v1"); }
+circuit tagHolder(): Bytes<32> { return pad(32, "verishield:v2:holder:v1"); }
+circuit tagAuth(): Bytes<32> { return pad(32, "verishield:v2:auth:v1"); }
+circuit tagChallenge(): Bytes<32> { return pad(32, "verishield:v2:chal:v1"); }
+
+struct IssuerEntry {
+  verifyingKey: JubjubPoint,
+  role: IssuerRole,
+  name: Bytes<32>,
+  active: Boolean,
+}
+
+// Private identity credential payload (witness-only). Commitment binds all
+// relevant claims; raw fields are never stored in public ledger state.
+// ageAtLeastYears is issuer-attested eligibility (authenticated by anchored commitment),
+// avoiding DOB-derived time-threshold disclosure in proof context.
+struct IdentityPayload {
+  schemaId: Bytes<32>,
+  holderBinding: Bytes<32>, // H(tagHolder, holderSecret)
+  kycVerified: Boolean,
+  ageAtLeastYears: Uint<16>, // issuer-attested minimum age eligibility
+  issuedAt: Uint<64>,
+  expiryDate: Uint<64>,
+}
+
+// Private financial credential payload (witness-only).
+struct FinancialPayload {
+  schemaId: Bytes<32>,
+  holderBinding: Bytes<32>, // must equal identity holderBinding
+  monthlyIncomeMinor: Uint<64>, // integer minor units (paise)
+  currency: Bytes<32>,          // e.g. pad(32,"INR")
+  creditScore: Uint<16>,        // 0..1000
+  creditModel: Bytes<32>,       // e.g. pad(32,"CIBIL")
+  issuedAt: Uint<64>,
+  expiryDate: Uint<64>,
+}
+
+// --- ledger state -----------------------------------------------------------
+export ledger adminKey: JubjubPoint;
+export ledger adminInitialized: Boolean;
+
+// Deployment-time admin binding (constructor arg = trusted deployer-supplied public key).
+// No post-deploy first-caller claim circuit.
+constructor(adminPk: JubjubPoint) {
+  adminKey = disclose(adminPk);
+  adminInitialized = true;
+}
+
+export ledger issuers: Map<Bytes<32>, IssuerEntry>;
+export ledger registeredIssuerKeyFingerprints: Set<Bytes<32>>; // prevents same authority key under different IDs
+export ledger identityAnchors: Map<Bytes<32>, Bytes<32>>;   // leaf -> issuerId
+export ledger financialAnchors: Map<Bytes<32>, Bytes<32>>;  // leaf -> issuerId
+export ledger revokedIdentity: Set<Bytes<32>>;              // commitment
+export ledger revokedFinancial: Set<Bytes<32>>;             // commitment
+
+// Policy (separate ledger fields for v8 struct simplicity).
+export ledger policyInitialized: Boolean;
+export ledger policyActive: Boolean;
+export ledger policyId: Bytes<32>;
+export ledger policyVersion: Uint<32>;
+export ledger policyMinAge: Uint<16>;
+export ledger policyMinIncomeMinor: Uint<64>;
+export ledger policyRequiredCurrency: Bytes<32>;
+export ledger policyMinCreditScore: Uint<16>;
+export ledger policyRequiredCreditModel: Bytes<32>;
+export ledger policyNetworkId: Bytes<32>;
+export ledger policyContractId: Bytes<32>;
+export ledger policyActionId: Bytes<32>;
+export ledger policyMaxChallengeLifetime: Uint<64>;
+
+// Challenge scope hash -> expiry (unix seconds). Authoritative issuance by admin.
+export ledger issuedChallenges: Map<Bytes<32>, Uint<64>>;
+export ledger usedNullifiers: Set<Bytes<32>>;
+
+export ledger authCounter: Counter;
+export ledger lastAuthorizationNullifier: Bytes<32>;
+export ledger lastAuthorizedApplication: Bytes<32>;
+export ledger lastAuthorizedBeneficiary: Bytes<32>;
+
+// --- witnesses (private) ----------------------------------------------------
+// Admin/issuer secrets are scalar witnesses; never hardcoded, never disclosed.
+witness adminSecret(): Field;
+witness issuerSecret(): Field;
+
+// Holder secret binds both credentials; NEVER disclosed.
+witness holderSecret(): Bytes<32>;
+
+// Private credential payloads and salts; NEVER disclosed.
+witness identityPayload(): IdentityPayload;
+witness identitySalt(): Bytes<32>;
+witness financialPayload(): FinancialPayload;
+witness financialSalt(): Bytes<32>;
+
+// --- pure helpers -----------------------------------------------------------
+export pure circuit holderBindingOf(secret: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([tagHolder(), secret]);
+}
+
+export pure circuit identityCommitmentFrom(
+  schemaId: Bytes<32>, holderBinding: Bytes<32>, kycVerified: Boolean, ageAtLeastYears: Uint<16>,
+  issuedAt: Uint<64>, expiryDate: Uint<64>, salt: Bytes<32>
+): Bytes<32> {
+  const p = IdentityPayload { schemaId: schemaId, holderBinding: holderBinding, kycVerified: kycVerified, ageAtLeastYears: ageAtLeastYears, issuedAt: issuedAt, expiryDate: expiryDate };
+  return persistentCommit<IdentityPayload>(p, salt);
+}
+
+export pure circuit financialCommitmentFrom(
+  schemaId: Bytes<32>, holderBinding: Bytes<32>, monthlyIncomeMinor: Uint<64>, currency: Bytes<32>,
+  creditScore: Uint<16>, creditModel: Bytes<32>, issuedAt: Uint<64>, expiryDate: Uint<64>, salt: Bytes<32>
+): Bytes<32> {
+  const p = FinancialPayload { schemaId: schemaId, holderBinding: holderBinding, monthlyIncomeMinor: monthlyIncomeMinor, currency: currency, creditScore: creditScore, creditModel: creditModel, issuedAt: issuedAt, expiryDate: expiryDate };
+  return persistentCommit<FinancialPayload>(p, salt);
+}
+
+pure circuit identityLeaf(issuerId: Bytes<32>, commitment: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>([tagIdentity(), issuerId, commitment]);
+}
+
+pure circuit financialLeaf(issuerId: Bytes<32>, commitment: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>([tagFinancial(), issuerId, commitment]);
+}
+
+pure circuit issuerKeyFingerprint(vk: JubjubPoint): Bytes<32> {
+  return persistentHash<Vector<2, Field>>([jubjubPointX(vk), jubjubPointY(vk)]);
+}
+
+// Scope-bound challenge key. Binds challenge to application/beneficiary/action/policy/version.
+export pure circuit challengeScopeKey(
+  challenge: Bytes<32>, applicationId: Bytes<32>, beneficiary: Bytes<32>,
+  actionId: Bytes<32>, policyIdV: Bytes<32>, policyVersionV: Uint<32>
+): Bytes<32> {
+  const versionTag = persistentHash<Vector<2, Uint<32>>>([policyVersionV, 1 as Uint<32>]);
+  return persistentHash<Vector<7, Bytes<32>>>([
+    tagChallenge(), challenge, applicationId, beneficiary, actionId, policyIdV, versionTag
+  ]);
+}
+
+export pure circuit nullifierOf(
+  networkId: Bytes<32>, contractId: Bytes<32>, policyIdV: Bytes<32>, policyVersionV: Uint<32>,
+  actionId: Bytes<32>, applicationId: Bytes<32>, beneficiary: Bytes<32>, challenge: Bytes<32>, holderBinding: Bytes<32>
+): Bytes<32> {
+  const versionTag = persistentHash<Vector<2, Uint<32>>>([policyVersionV, 1 as Uint<32>]);
+  return persistentHash<Vector<10, Bytes<32>>>([
+    tagAuth(), networkId, contractId, policyIdV, versionTag,
+    actionId, applicationId, beneficiary, challenge, holderBinding
+  ]);
+}
+
+// --- internal guards --------------------------------------------------------
+circuit requireAdmin(): [] {
+  assert(adminInitialized, "Admin not initialized");
+  const candidate = ecMulGenerator(adminSecret());
+  assert(jubjubPointX(candidate) == jubjubPointX(adminKey), "Unauthorized admin");
+  assert(jubjubPointY(candidate) == jubjubPointY(adminKey), "Unauthorized admin");
+}
+
+circuit requireActiveIssuer(issuerId: Bytes<32>, expectedRole: IssuerRole): IssuerEntry {
+  assert(issuers.member(disclose(issuerId)), "Unknown issuer");
+  const issuer = issuers.lookup(disclose(issuerId));
+  assert(issuer.active, "Issuer inactive");
+  assert(issuer.role == expectedRole, "Issuer role mismatch");
+  return issuer;
+}
+
+circuit requireIssuerAuthority(issuerId: Bytes<32>, expectedRole: IssuerRole): IssuerEntry {
+  const issuer = requireActiveIssuer(issuerId, expectedRole);
+  const candidate = ecMulGenerator(issuerSecret());
+  assert(jubjubPointX(candidate) == jubjubPointX(issuer.verifyingKey), "Unauthorized issuer");
+  assert(jubjubPointY(candidate) == jubjubPointY(issuer.verifyingKey), "Unauthorized issuer");
+  return issuer;
+}
+
+// --- admin/setup (authority required; no hardcoded secrets) -----------------
+// Admin is established by constructor argument at deployment (trusted deployer).
+// No externally claimable initialization circuit.
+
+// Issuer self-registers own key (no admin secret sharing). Starts inactive until approved.
+export circuit registerIssuer(issuerId: Bytes<32>, role: IssuerRole, name: Bytes<32>): [] {
+  assert(!issuers.member(disclose(issuerId)), "Issuer already registered");
+  const vk = ecMulGenerator(issuerSecret());
+  const fp = disclose(issuerKeyFingerprint(vk));
+  assert(!registeredIssuerKeyFingerprints.member(fp), "Issuer authority key already registered");
+  issuers.insert(disclose(issuerId), IssuerEntry { verifyingKey: disclose(vk), role: disclose(role), name: disclose(name), active: false });
+  registeredIssuerKeyFingerprints.insert(fp);
+}
+
+// Admin approves/activates or deactivates an issuer.
+export circuit setIssuerActive(issuerId: Bytes<32>, active: Boolean): [] {
+  requireAdmin();
+  assert(issuers.member(disclose(issuerId)), "Unknown issuer");
+  const issuer = issuers.lookup(disclose(issuerId));
+  issuers.insert(disclose(issuerId), IssuerEntry { verifyingKey: issuer.verifyingKey, role: issuer.role, name: issuer.name, active: disclose(active) });
+}
+
+export circuit setPolicy(
+  policyIdV: Bytes<32>, policyVersionV: Uint<32>, minAge: Uint<16>, minIncomeMinor: Uint<64>,
+  requiredCurrency: Bytes<32>, minCreditScore: Uint<16>, requiredCreditModel: Bytes<32>,
+  networkIdV: Bytes<32>, contractIdV: Bytes<32>, actionIdV: Bytes<32>, maxChallengeLifetime: Uint<64>, active: Boolean
+): [] {
+  requireAdmin();
+  // Strictly increasing policy version.
+  if (policyInitialized) {
+    assert(disclose(policyVersionV) > policyVersion, "Policy version must increase");
+  }
+  policyId = disclose(policyIdV);
+  policyVersion = disclose(policyVersionV);
+  policyMinAge = disclose(minAge);
+  policyMinIncomeMinor = disclose(minIncomeMinor);
+  policyRequiredCurrency = disclose(requiredCurrency);
+  policyMinCreditScore = disclose(minCreditScore);
+  policyRequiredCreditModel = disclose(requiredCreditModel);
+  policyNetworkId = disclose(networkIdV);
+  policyContractId = disclose(contractIdV);
+  policyActionId = disclose(actionIdV);
+  policyMaxChallengeLifetime = disclose(maxChallengeLifetime);
+  policyActive = disclose(active);
+  policyInitialized = true;
+}
+
+// Authoritative challenge issuance (admin). Bound to application/beneficiary/action/policy/version and expiry.
+// Lifetime limit is enforced relative to current ledger block time (expiry must be in future).
+// Max-lifetime bound is documented as a v8 limitation: no blockTime() getter in 0.23.0; enforced by admin policy/procedure.
+export circuit issueChallenge(
+  challenge: Bytes<32>, applicationId: Bytes<32>, beneficiary: Bytes<32>,
+  actionId: Bytes<32>, policyIdV: Bytes<32>, policyVersionV: Uint<32>, issuedAt: Uint<64>, expiresAt: Uint<64>
+): [] {
+  requireAdmin();
+  assert(policyInitialized, "Policy not initialized");
+  assert(disclose(policyIdV) == policyId, "Challenge policy id mismatch");
+  assert(disclose(policyVersionV) == policyVersion, "Challenge policy version mismatch");
+  assert(disclose(actionId) == policyActionId, "Challenge action mismatch");
+  const key = challengeScopeKey(disclose(challenge), disclose(applicationId), disclose(beneficiary), disclose(actionId), disclose(policyIdV), disclose(policyVersionV));
+  assert(!issuedChallenges.member(key), "Challenge already issued");
+  // Authoritative lifetime limits: issuedAt not in future, expiresAt in future, bounded by active policy.
+  assert(blockTimeGte(disclose(issuedAt)), "Challenge issuedAt is in future");
+  assert(blockTimeLt(disclose(expiresAt)), "Challenge expiry must be in future");
+  assert(disclose(expiresAt) > disclose(issuedAt), "Challenge expiry must be after issuedAt");
+  assert((disclose(expiresAt) - disclose(issuedAt)) as Uint<64> <= policyMaxChallengeLifetime, "Challenge lifetime exceeds policy maximum");
+  assert((disclose(expiresAt) - disclose(issuedAt)) as Uint<64> <= 3600 as Uint<64>, "Challenge lifetime exceeds global ceiling");
+  issuedChallenges.insert(key, disclose(expiresAt));
+}
+
+// --- issuer-authorized anchoring / revocation -------------------------------
+export circuit anchorIdentityCredential(issuerId: Bytes<32>, commitment: Bytes<32>): Bytes<32> {
+  requireIssuerAuthority(issuerId, IssuerRole.IDENTITY_KYC);
+  const leaf = identityLeaf(disclose(issuerId), disclose(commitment));
+  assert(!identityAnchors.member(leaf), "Identity credential already anchored");
+  identityAnchors.insert(leaf, disclose(issuerId));
+  return disclose(leaf);
+}
+
+export circuit anchorFinancialCredential(issuerId: Bytes<32>, commitment: Bytes<32>): Bytes<32> {
+  requireIssuerAuthority(issuerId, IssuerRole.FINANCIAL);
+  const leaf = financialLeaf(disclose(issuerId), disclose(commitment));
+  assert(!financialAnchors.member(leaf), "Financial credential already anchored");
+  financialAnchors.insert(leaf, disclose(issuerId));
+  return disclose(leaf);
+}
+
+export circuit revokeIdentityCredential(issuerId: Bytes<32>, commitment: Bytes<32>): [] {
+  requireIssuerAuthority(issuerId, IssuerRole.IDENTITY_KYC);
+  revokedIdentity.insert(disclose(commitment));
+}
+
+export circuit revokeFinancialCredential(issuerId: Bytes<32>, commitment: Bytes<32>): [] {
+  requireIssuerAuthority(issuerId, IssuerRole.FINANCIAL);
+  revokedFinancial.insert(disclose(commitment));
+}
+
+// --- protected dual-credential authorization ---------------------------------
+export circuit authorize(
+  identityIssuerId: Bytes<32>,
+  financialIssuerId: Bytes<32>,
+  identityCommitment: Bytes<32>,
+  financialCommitment: Bytes<32>,
+  applicationId: Bytes<32>,
+  beneficiary: Bytes<32>,
+  challenge: Bytes<32>,
+  policyIdIn: Bytes<32>,
+  policyVersionIn: Uint<32>,
+  networkIdIn: Bytes<32>,
+  contractIdIn: Bytes<32>,
+  actionIdIn: Bytes<32>
+): Boolean {
+  // --- policy/context checks (trusted ledger state vs caller inputs) ----------
+  assert(policyInitialized, "Policy not initialized");
+  assert(policyActive, "Policy inactive");
+  assert(disclose(policyIdIn) == policyId, "Policy id mismatch");
+  assert(disclose(policyVersionIn) == policyVersion, "Policy version mismatch");
+  assert(disclose(networkIdIn) == policyNetworkId, "Network context mismatch");
+  assert(disclose(contractIdIn) == policyContractId, "Contract context mismatch");
+  assert(disclose(actionIdIn) == policyActionId, "Action mismatch");
+
+  // --- distinct issuer identities/roles ---------------------------------------
+  assert(disclose(identityIssuerId) != disclose(financialIssuerId), "Issuers must be independent");
+  requireActiveIssuer(identityIssuerId, IssuerRole.IDENTITY_KYC);
+  requireActiveIssuer(financialIssuerId, IssuerRole.FINANCIAL);
+
+  // --- challenge (authoritative issuance, scope binding, expiry, single-use) --
+  const key = challengeScopeKey(disclose(challenge), disclose(applicationId), disclose(beneficiary), disclose(actionIdIn), disclose(policyIdIn), disclose(policyVersionIn));
+  assert(issuedChallenges.member(key), "Challenge not issued");
+  const challengeExpiry = issuedChallenges.lookup(key);
+  assert(blockTimeLt(challengeExpiry), "Challenge expired");
+
+  // --- private witnesses ------------------------------------------------------
+  const secret = holderSecret();
+  const hb = holderBindingOf(secret);
+  const idp = identityPayload();
+  const ids = identitySalt();
+  const fp = financialPayload();
+  const fs = financialSalt();
+
+  // --- same-holder binding (private witness possession) -----------------------
+  assert(idp.holderBinding == hb, "Identity holder binding mismatch");
+  assert(fp.holderBinding == hb, "Financial holder binding mismatch");
+  assert(idp.holderBinding == fp.holderBinding, "Holder binding mismatch across credentials");
+
+  // --- credential authenticity (recompute commitments, verify anchors) ---------
+  const idc = persistentCommit<IdentityPayload>(idp, ids);
+  assert(idc == disclose(identityCommitment), "Identity commitment mismatch");
+  const idLeaf = identityLeaf(disclose(identityIssuerId), disclose(identityCommitment));
+  assert(identityAnchors.member(idLeaf), "Identity credential not anchored");
+  assert(identityAnchors.lookup(idLeaf) == disclose(identityIssuerId), "Identity anchor issuer mismatch");
+  assert(!revokedIdentity.member(disclose(identityCommitment)), "Identity credential revoked");
+
+  const fc = persistentCommit<FinancialPayload>(fp, fs);
+  assert(fc == disclose(financialCommitment), "Financial commitment mismatch");
+  const fLeaf = financialLeaf(disclose(financialIssuerId), disclose(financialCommitment));
+  assert(financialAnchors.member(fLeaf), "Financial credential not anchored");
+  assert(financialAnchors.lookup(fLeaf) == disclose(financialIssuerId), "Financial anchor issuer mismatch");
+  assert(!revokedFinancial.member(disclose(financialCommitment)), "Financial credential revoked");
+
+  // --- eligibility checks (authenticated payload claims only) -----------------
+  // Age eligibility is issuer-attested in the committed payload (no DOB disclosed).
+  assert(idp.ageAtLeastYears >= policyMinAge, "Age below minimum");
+  assert(idp.kycVerified, "KYC not verified");
+
+  // Financial thresholds (bounded integer types).
+  assert(fp.monthlyIncomeMinor >= policyMinIncomeMinor, "Income below minimum");
+  assert(fp.currency == policyRequiredCurrency, "Unsupported currency");
+  assert(fp.creditScore >= policyMinCreditScore, "Credit score below minimum");
+  assert(fp.creditModel == policyRequiredCreditModel, "Unsupported credit model");
+
+  // Validity periods (trusted ledger time).
+  assert(blockTimeLt(disclose(idp.expiryDate)), "Identity credential expired");
+  assert(blockTimeLt(disclose(fp.expiryDate)), "Financial credential expired");
+
+  // --- nullifier (single-use, scope-bound) ------------------------------------
+  // nf is a one-way hash (domain-separated) over scope + holder binding.
+  // Disclose is required by Compact for ledger use; raw secret/binding are not disclosed.
+  const nf = disclose(nullifierOf(
+    disclose(networkIdIn), disclose(contractIdIn), disclose(policyIdIn), disclose(policyVersionIn),
+    disclose(actionIdIn), disclose(applicationId), disclose(beneficiary), disclose(challenge), hb
+  ));
+  assert(!usedNullifiers.member(nf), "Duplicate authorization (nullifier used)");
+
+  // --- atomic protected-state mutation -----------------------------------------
+  issuedChallenges.remove(key);         // consume challenge
+  usedNullifiers.insert(nf);            // consume nullifier
+  authCounter.increment(1);
+  lastAuthorizationNullifier = nf;
+  lastAuthorizedApplication = disclose(applicationId);
+  lastAuthorizedBeneficiary = disclose(beneficiary);
+  return true;
+}
